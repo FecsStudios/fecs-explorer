@@ -1,6 +1,9 @@
-# Fecs Explorer
+<p align="center">
+  <img src="assets/fecs-explorer.png" alt="Fecs Explorer" width="128" />
+</p>
+<h1 align="center">Fecs Explorer</h1>
 
-Fecs Explorer es un gestor de archivos nativo para Linux, desarrollado por Fecs Studios con Rust, GTK4 y Libadwaita.
+Gestor de archivos nativo para Linux, desarrollado por Fecs Studios con Rust, GTK4 y Libadwaita.
 
 ## Instalación rápida (un solo comando)
 
@@ -21,8 +24,6 @@ sudo apt install libadwaita-1-0
 ## Actualizaciones automáticas
 
 La aplicación comprueba automáticamente si hay una nueva versión disponible en GitHub Releases y muestra un banner discreto con la opción de actualizar y reiniciar, todo sin necesidad de `sudo`.
-
-## Estado actual
 
 ## Estado actual
 
