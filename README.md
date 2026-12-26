@@ -2,6 +2,28 @@
 
 Fecs Explorer es un gestor de archivos nativo para Linux, desarrollado por Fecs Studios con Rust, GTK4 y Libadwaita.
 
+## Instalación rápida (un solo comando)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FecsStudios/fecs-explorer/master/install.sh | bash
+```
+
+Esto instala el binario en `$HOME/.local/bin/fecs-explorer` y crea el lanzador de escritorio, sin necesidad de `sudo`.
+
+## Compatibilidad
+
+El binario oficial funciona en CachyOS/Arch, Fedora, Ubuntu 24.04+ y Linux Mint 22+ (incluido XFCE). Si usas XFCE y falta la librería, instálala con:
+
+```bash
+sudo apt install libadwaita-1-0
+```
+
+## Actualizaciones automáticas
+
+La aplicación comprueba automáticamente si hay una nueva versión disponible en GitHub Releases y muestra un banner discreto con la opción de actualizar y reiniciar, todo sin necesidad de `sudo`.
+
+## Estado actual
+
 ## Estado actual
 
 Incluye navegación por pestañas, barra lateral, búsqueda recursiva, selección múltiple, creación de carpetas, apertura con la aplicación predeterminada, copiar, cortar, pegar, renombrar y eliminación permanente con confirmación.
