@@ -1,0 +1,33 @@
+# Maintainer: Fecs Studios
+pkgname=fecs-explorer
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native GTK4 file manager with file organization and previews"
+arch=('x86_64')
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'glib2')
+optdepends=(
+    'ffmpegthumbnailer: video thumbnails'
+    'poppler: PDF thumbnails'
+)
+makedepends=('rust' 'cargo')
+source=()
+sha256sums=()
+
+_project_root="$(realpath "${startdir}/../..")"
+
+build() {
+    cd "$_project_root"
+    cargo build --release --locked
+}
+
+package() {
+    cd "$_project_root"
+    install -Dm755 target/release/fecs-explorer "$pkgdir/usr/bin/fecs-explorer"
+    install -Dm755 packaging/desktop/com.fecsstudios.FecsExplorer.desktop \
+        "$pkgdir/usr/share/applications/com.fecsstudios.FecsExplorer.desktop"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 docs/LIMITACIONES.md \
+        "$pkgdir/usr/share/doc/$pkgname/LIMITACIONES.md"
+}

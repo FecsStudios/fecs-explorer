@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Fecs Explorer
+Comment=Browse, organize, and preview local files
+Exec=fecs-explorer %U
+Terminal=false
+Type=Application
+Categories=System;FileManager;FileTools;
+StartupNotify=true
+MimeType=inode/directory;

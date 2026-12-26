@@ -1,0 +1,47 @@
+# Fecs Explorer
+
+Fecs Explorer es un gestor de archivos nativo para Linux, desarrollado por Fecs Studios con Rust, GTK4 y Libadwaita.
+
+## Estado actual
+
+Incluye navegación por pestañas, barra lateral, búsqueda recursiva, selección múltiple, creación de carpetas, apertura con la aplicación predeterminada, copiar, cortar, pegar, renombrar y eliminación permanente con confirmación.
+
+Las pestañas se pueden reordenar arrastrándolas. El botón **Panel doble** abre una segunda ubicación con historial Atrás/Adelante, búsqueda recursiva, orden y vista propios; la ubicación se restaura al iniciar. Los elementos se pueden copiar o mover entre paneles desde su menú o arrastrándolos a una carpeta. También se aceptan varios archivos desde otras aplicaciones; mantén **Ctrl** al soltarlos para copiar en lugar de mover.
+
+Incluye vistas de lista, iconos, detalles y galería; ordenación por nombre, tamaño, fecha y tipo; iconos por tipo de archivo y miniaturas con caché local; papelera mediante GIO; ejecución y reglas persistentes de Fecs Smart Organizer; historial y deshacer seguro de movimientos.
+
+Las miniaturas de PDF y vídeo usan `pdftoppm` (paquete `poppler`) y `ffmpegthumbnailer` cuando están instalados. Sin esas herramientas, los archivos siguen abriéndose con la aplicación predeterminada.
+
+Las ubicaciones se manejan con GIO: los montajes GVfs aparecen en la barra lateral y se pueden navegar por URI, incluyendo operaciones básicas, búsqueda, historial, pestañas y transferencias. Los protocolos disponibles dependen de los backends GVfs instalados/configurados (por ejemplo, SMB, SFTP, WebDAV o MTP); Fecs Explorer no instala ni configura esos backends.
+
+La aplicación puede registrarse como manejador de carpetas; al abrir una carpeta desde el escritorio, la ubicación se envía al explorador. Desde **Configuración → Tema** puedes elegir **Automático**, **Claro** u **Oscuro**; Automático sigue el tema del sistema. La interfaz Fluent se inspira en el Explorador de Windows 11 y adapta los colores, los iconos de carpetas y los controles al tema elegido.
+
+
+## Compilar
+
+```bash
+cargo build
+cargo test
+cargo run
+```
+
+Para construir el paquete Arch desde un checkout local:
+
+```bash
+cd packaging/arch
+makepkg -si
+```
+
+El PKGBUILD empaqueta el checkout actual; falta definir una URL de publicación antes de distribuirlo como paquete fuente remoto.
+
+Dependencias de desarrollo en Arch Linux:
+
+```bash
+sudo pacman -S --needed rust gtk4 libadwaita
+```
+
+Para miniaturas opcionales de PDF y vídeo:
+
+```bash
+sudo pacman -S --needed poppler ffmpegthumbnailer
+```
