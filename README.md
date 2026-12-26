@@ -25,6 +25,18 @@ sudo apt install libadwaita-1-0
 
 La aplicación comprueba automáticamente si hay una nueva versión disponible en GitHub Releases y muestra un banner discreto con la opción de actualizar y reiniciar, todo sin necesidad de `sudo`.
 
+## Novedades en v1.0.1
+
+- **Actualizador mejorado**: nuevo módulo de actualización con diálogo estilo Vidrio que muestra la versión disponible y las novedades, con botones "Actualizar" y "Más tarde". Opción "Buscar actualizaciones" en el menú Opciones. Descarga a archivo temporal, verificación, reemplazo atómico del binario y oferta de reinicio, todo sin necesidad de `sudo`.
+- **Pie de ventana dinámico**: la versión mostrada en el pie de la ventana se lee ahora de `CARGO_PKG_VERSION` en lugar de estar hardcodeada.
+- **Vistas mejoradas**:
+  - **Lista**: filas compactas con solo icono y nombre, sin encabezados.
+  - **Detalles**: filas con Nombre, Tipo, Tamaño y Fecha de modificación, columnas alineadas, encabezados visibles solo en este modo.
+  - **Íconos**: rejilla de tarjetas (~140×145 px) con icono de 80 px centrado y nombre centrado debajo (máximo 2 líneas con "…").
+  - **Galería**: tarjetas más grandes (~200×190 px) con miniatura de imágenes y PDF, nombre centrado debajo.
+- **Menú "Ver"**: marca la vista activa y la aplicación la recuerda al reiniciar.
+- **Ctrl+A**: selecciona todo en ambos paneles (ListBox y vistas de rejilla).
+
 ## Estado actual
 
 Incluye navegación por pestañas, barra lateral, búsqueda recursiva, selección múltiple, creación de carpetas, apertura con la aplicación predeterminada, copiar, cortar, pegar, renombrar y eliminación permanente con confirmación.

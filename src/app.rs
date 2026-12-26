@@ -1,3 +1,4 @@
+use crate::filesystem::desktop::resolve_desktop_icon;
 use crate::filesystem::devices::Drive;
 use crate::filesystem::location::Location;
 use crate::filesystem::operations::{self, FileEntry};
@@ -6,8 +7,10 @@ use adw::prelude::*;
 use gio::prelude::*;
 use gtk4 as gtk;
 use gtk4::prelude::*;
+use glib::Propagation;
 use gdk_pixbuf::PixbufLoader;
 use gtk4::gdk;
+
 use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -17,13 +20,48 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::sync::mpsc;
 use std::thread;
-use crate::updater;
+use crate::update;
 
 #[derive(Clone)]
 struct TabState {
     path: Location,
     back: Vec<Location>,
     forward: Vec<Location>,
+}
+
+/// Modo de selección durante el arrastre de goma (rubberband).
+#[derive(Clone, Copy, PartialEq)]
+enum RubberbandMode {
+    Replace, // Sin teclas: reemplaza la selección
+    Toggle,  // Ctrl: invierte el estado de los elementos tocados
+    Add,     // Shift: añade los elementos tocados
+}
+
+/// Estado de selección por arrastre (rubberband) para una lista de archivos.
+#[derive(Clone)]
+struct RubberbandState {
+    start: Rc<Cell<(f64, f64)>>,
+    current: Rc<Cell<(f64, f64)>>,
+    active: Rc<Cell<bool>>,
+    mode: Rc<Cell<RubberbandMode>>,
+    modifiers: Rc<Cell<gtk::gdk::ModifierType>>,
+    drawing: Rc<RefCell<Option<gtk::DrawingArea>>>,
+    /// Fila ancla para selección por rango (Shift+clic).
+    anchor_row: Rc<RefCell<Option<gtk::ListBoxRow>>>,
+}
+
+impl RubberbandState {
+    fn new() -> Self {
+        Self {
+            start: Rc::new(Cell::new((0.0, 0.0))),
+            current: Rc::new(Cell::new((0.0, 0.0))),
+            active: Rc::new(Cell::new(false)),
+            mode: Rc::new(Cell::new(RubberbandMode::Replace)),
+            modifiers: Rc::new(Cell::new(gtk::gdk::ModifierType::empty())),
+            drawing: Rc::new(RefCell::new(None)),
+            anchor_row: Rc::new(RefCell::new(None)),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -864,12 +902,56 @@ window.fecs-window.dark.theme-glass .fecs-drive-icon {
   color: #ffffff;
 }
 
-/* Drive card hover for glass theme */
-window.fecs-window.theme-glass .fecs-drive-card:hover,
-window.fecs-window.dark.theme-glass .fecs-drive-card:hover {
-  border-color: rgba(147, 197, 253, 0.55);
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.08) 100%);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+/* Menu Ver: boton de vista activa */
+.fecs-view-active {
+  background-color: rgba(255, 255, 255, 0.20);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 6px;
+  color: #ffffff;
+  font-weight: 600;
+}
+.fecs-view-active:hover {
+  background-color: rgba(255, 255, 255, 0.30);
+}
+
+/* Tarjetas de las vistas Íconos y Galería (FlowBox) */
+.fecs-card {
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 6px;
+  background: rgba(0, 0, 0, 0.04);
+  transition: all 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fecs-card:hover {
+  border-color: rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.10);
+}
+.fecs-card:selected {
+  border: 1px solid #60cdff;
+  background: linear-gradient(180deg, rgba(96, 205, 255, 0.25), rgba(48, 150, 200, 0.15));
+  box-shadow: 0 0 0 1px #60cdff, 0 4px 12px rgba(0, 0, 0, 0.25);
+}
+.fecs-card:selected .fecs-card-name {
+  color: #ffffff;
+}
+.fecs-card-name {
+  color: #e2e8f0;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Filas de lista: resalte cubre exactamente la fila */
+.fecs-file-list row:selected {
+  background-color: transparent;
+  background-image: linear-gradient(90deg, rgba(52, 142, 255, 0.45), rgba(32, 98, 192, 0.25));
+  border: 1px solid rgba(145, 212, 255, 0.55);
+  border-radius: 8px;
+}
+.fecs-file-list row:hover {
+  background-color: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.20);
+  border-radius: 8px;
 }
         ",
     );
@@ -951,11 +1033,29 @@ fn apply_preferences(browser: &Browser, icon_size: u16, density: &str, theme: &s
     }
 }
 
+/// Marca como activo el botón del menú "Ver" que corresponde al modo actual.
+fn update_active_view_button(
+    browser: &Browser,
+    view_buttons: &Rc<RefCell<Vec<gtk::Button>>>,
+) {
+    let active = browser.view_mode.borrow().clone();
+    for btn in view_buttons.borrow().iter() {
+        let label = btn.label().unwrap_or_default();
+        if label.as_str() == active {
+            btn.add_css_class("fecs-view-active");
+        } else {
+            btn.remove_css_class("fecs-view-active");
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Browser {
     window: adw::ApplicationWindow,
     path_entry: gtk::Entry,
     list: gtk::ListBox,
+    icon_grid: gtk::FlowBox,
+    scroller_for_view: gtk::ScrolledWindow,
     home_section: gtk::Box,
     device_cards: gtk::FlowBox,
     device_list: gtk::ListBox,
@@ -970,6 +1070,8 @@ struct Browser {
     secondary_search: gtk::SearchEntry,
     secondary_search_debounce: Rc<Cell<u64>>,
     secondary_list: gtk::ListBox,
+    secondary_icon_grid: gtk::FlowBox,
+    secondary_scroller_for_view: gtk::ScrolledWindow,
     secondary_status: gtk::Label,
     secondary_generation: Arc<AtomicU64>,
     secondary_view_mode: Rc<RefCell<String>>,
@@ -991,6 +1093,217 @@ struct Browser {
     density: Rc<RefCell<String>>,
     context_popover: Rc<RefCell<Option<glib::WeakRef<gtk::Popover>>>>,
     _mount_monitor: gio::VolumeMonitor,
+    rubberband: RubberbandState,
+    secondary_rubberband: RubberbandState,
+}
+
+/// Evalúa la intersección del rectángulo de arrastre con las filas del ListBox
+/// y selecciona/deselecciona en consecuencia.
+fn _update_rubberband_selection(
+    list: &gtk::ListBox,
+    scroller: &gtk::ScrolledWindow,
+    rb: &RubberbandState,
+) {
+    if !rb.active.get() {
+        return;
+    }
+    let (sx, sy) = rb.start.get();
+    let (cx, cy) = rb.current.get();
+    let rect_x = sx.min(cx);
+    let rect_y = sy.min(cy) + scroller.vadjustment().value() as f64;
+    let rect_w = (cx - sx).abs();
+    let rect_h = (cy - sy).abs();
+
+    if rect_w < 2.0 && rect_h < 2.0 {
+        return;
+    }
+
+    let modifiers = rb.modifiers.get();
+    let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+    let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+
+    if !ctrl && !shift {
+        list.unselect_all();
+    }
+
+    let mut child = list.first_child();
+    while let Some(row_widget) = child {
+        if let Some(row) = row_widget.downcast_ref::<gtk::ListBoxRow>() {
+            if let Some(alloc) = row.compute_bounds(list) {
+                let row_x = alloc.x() as f64;
+                let row_y = alloc.y() as f64;
+                let row_w = alloc.width() as f64;
+                let row_h = alloc.height() as f64;
+
+                let intersects = rect_x < row_x + row_w
+                    && rect_x + rect_w > row_x
+                    && rect_y < row_y + row_h
+                    && rect_y + rect_h > row_y;
+
+                if intersects {
+                    if ctrl {
+                        // Invertir estado
+                        if row.is_selected() {
+                            list.unselect_row(row);
+                        } else {
+                            list.select_row(Some(row));
+                        }
+                    } else {
+                        // Shift o sin tecla: añadir (si shift) o seleccionar (si sin tecla, ya se hizo unselect_all arriba)
+                        list.select_row(Some(row));
+                    }
+                }
+            }
+        }
+        child = row_widget.next_sibling();
+    }
+}
+
+/// Configura el rubberband (selección por arrastre) para un par ListBox/ScrolledWindow.
+/// Crea el overlay con DrawingArea, el EventControllerKey para modificadores y el GestureDrag.
+fn setup_rubberband(
+    list: &gtk::ListBox,
+    scroller: &gtk::ScrolledWindow,
+    rb: &RubberbandState,
+    parent: &gtk::Box,
+) {
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(scroller));
+
+    let rb_drawing = gtk::DrawingArea::new();
+    let rb_for_draw = rb.clone();
+    rb_drawing.set_draw_func(move |_, cr, _width, _height| {
+        if rb_for_draw.active.get() {
+            let (sx, sy) = rb_for_draw.start.get();
+            let (cx, cy) = rb_for_draw.current.get();
+            let x = sx.min(cx);
+            let y = sy.min(cy);
+            let w = (cx - sx).abs();
+            let h = (cy - sy).abs();
+            if w > 2.0 && h > 2.0 {
+                cr.set_source_rgba(0.25, 0.5, 0.95, 0.22);
+                cr.rectangle(x, y, w, h);
+                cr.fill().ok();
+                cr.set_source_rgba(0.25, 0.5, 0.95, 0.85);
+                cr.set_line_width(1.0);
+                cr.rectangle(x, y, w, h);
+                cr.stroke().ok();
+            }
+        }
+    });
+    rb_drawing.set_visible(false);
+    overlay.add_overlay(&rb_drawing);
+    *rb.drawing.borrow_mut() = Some(rb_drawing.clone());
+
+    // EventControllerKey para rastrear teclas modificadoras
+    let key_ctrl = gtk::EventControllerKey::new();
+    let rb_for_key = rb.clone();
+    key_ctrl.connect_key_pressed(move |_, keyval, _, modifiers| {
+        rb_for_key.modifiers.set(modifiers);
+        let _ = keyval;
+        Propagation::Proceed
+    });
+    let rb_for_keyup = rb.clone();
+    key_ctrl.connect_key_released(move |_, keyval, _, modifiers| {
+        rb_for_keyup.modifiers.set(modifiers);
+        let _ = keyval;
+    });
+    overlay.add_controller(key_ctrl);
+
+    // GestureDrag para selección por arrastre
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(gtk::gdk::BUTTON_PRIMARY);
+    let list_for_drag = list.clone();
+    let scroller_for_drag = scroller.clone();
+    let rb_for_drag = rb.clone();
+
+    // Capturar el estado actual de teclas modificadoras al crear el gesto
+    rb_for_drag.modifiers.set(gtk::gdk::ModifierType::empty());
+
+    drag.connect_drag_begin(move |_, start_x, start_y| {
+        let list_y = start_y + scroller_for_drag.vadjustment().value();
+        if list_for_drag.row_at_y(list_y as i32).is_some() {
+            rb_for_drag.active.set(false);
+            return;
+        }
+        rb_for_drag.start.set((start_x, start_y));
+        rb_for_drag.current.set((start_x, start_y));
+        rb_for_drag.active.set(true);
+        if let Some(dw) = rb_for_drag.drawing.borrow().as_ref() {
+            dw.set_visible(true);
+            dw.queue_draw();
+        }
+    });
+    let list_for_update = list.clone();
+    let scroller_for_update = scroller.clone();
+    let rb_for_update = rb.clone();
+    drag.connect_drag_update(move |_, offset_x, offset_y| {
+        if !rb_for_update.active.get() {
+            return;
+        }
+        let (sx, sy) = rb_for_update.start.get();
+        let cx = sx + offset_x;
+        let cy = sy + offset_y;
+        rb_for_update.current.set((cx, cy));
+        if let Some(dw) = rb_for_update.drawing.borrow().as_ref() {
+            dw.queue_draw();
+        }
+        _update_rubberband_selection(&list_for_update, &scroller_for_update, &rb_for_update);
+
+        // Auto-scroll al llegar al borde superior o inferior
+        let vadj = scroller_for_update.vadjustment();
+        let page_size = vadj.page_size();
+        let upper = vadj.upper();
+        let lower = vadj.lower();
+        let val = vadj.value();
+        let margin = 30.0;
+        let step = page_size * 0.15;
+        if cy < margin && val > lower {
+            vadj.set_value((val - step).max(lower));
+        } else if cy > upper - margin && val < upper - page_size {
+            vadj.set_value((val + step).min(upper - page_size));
+        }
+    });
+    let list_for_end = list.clone();
+    let scroller_for_end = scroller.clone();
+    let rb_for_end = rb.clone();
+    drag.connect_drag_end(move |_, _offset_x, _offset_y| {
+        if rb_for_end.active.get() {
+            _update_rubberband_selection(&list_for_end, &scroller_for_end, &rb_for_end);
+            rb_for_end.active.set(false);
+            rb_for_end.modifiers.set(gtk::gdk::ModifierType::empty());
+            if let Some(dw) = rb_for_end.drawing.borrow().as_ref() {
+                dw.set_visible(false);
+                dw.queue_draw();
+            }
+        }
+    });
+    overlay.add_controller(drag);
+
+    // Clic izquierdo en zona vacía: limpia la selección
+    let empty_click = gtk::GestureClick::new();
+    empty_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+    let list_for_empty = list.clone();
+    let scroller_for_empty = scroller.clone();
+    empty_click.connect_pressed(move |_, _, x, y| {
+        let list_y = y + scroller_for_empty.vadjustment().value();
+        if list_for_empty.row_at_y(list_y as i32).is_none() {
+            list_for_empty.unselect_all();
+        }
+    });
+    overlay.add_controller(empty_click);
+
+    parent.append(&overlay);
+}
+
+/// Limpia el estado del rubberband (oculta rectángulo, desactiva arrastre).
+fn clear_rubberband(rb: &RubberbandState) {
+    rb.active.set(false);
+    rb.modifiers.set(gtk::gdk::ModifierType::empty());
+    if let Some(dw) = rb.drawing.borrow().as_ref() {
+        dw.set_visible(false);
+        dw.queue_draw();
+    }
 }
 
 fn build_ui(app: &adw::Application) {
@@ -1046,22 +1359,17 @@ fn build_ui(app: &adw::Application) {
     window.set_content(Some(&root));
 
     // ── Auto-actualización: verificar en segundo plano ──
-    let (tx, rx) = mpsc::channel::<Option<updater::UpdateInfo>>();
-    let tx_clone = tx.clone();
-    thread::spawn(move || {
-        let result = updater::check_for_update();
-        let _ = tx_clone.send(result);
-    });
+    let (tx, rx) = mpsc::channel::<Option<update::UpdateInfo>>();
+    let window_for_update = window.clone();
+    update::check_for_update_async(tx.clone());
 
-    // Banner de actualización (oculto por defecto)
-    let update_banner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    update_banner.add_css_class("fecs-update-banner");
-    update_banner.set_visible(false);
-    update_banner.set_margin_start(12);
-    update_banner.set_margin_end(12);
-    update_banner.set_margin_top(6);
-    update_banner.set_margin_bottom(6);
-    root.append(&update_banner);
+    let rx_clone = rx;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        if let Ok(Some(info)) = rx_clone.try_recv() {
+            update::show_update_dialog(&window_for_update, info, move || {});
+        }
+        true.into()
+    });
 
     let header = adw::HeaderBar::new();
     header.add_css_class("fecs-header");
@@ -1106,6 +1414,7 @@ fn build_ui(app: &adw::Application) {
     let terminal_button = popover_action_button("Abrir terminal");
     let trash_button = popover_action_button("Papelera");
     let settings_button = popover_action_button("Configuración");
+    let check_updates_button = popover_action_button("Buscar actualizaciones");
     for btn in [
         &rename_button,
         &organize_button,
@@ -1115,11 +1424,29 @@ fn build_ui(app: &adw::Application) {
         &terminal_button,
         &trash_button,
         &settings_button,
+        &check_updates_button,
     ] {
         options_box.append(btn);
         let pop = options_popover.clone();
         btn.connect_clicked(move |_| pop.popdown());
     }
+
+    let window_for_check = window.clone();
+    check_updates_button.connect_clicked(move |_| {
+        let (tx, rx) = mpsc::channel::<Option<update::UpdateInfo>>();
+        let win = window_for_check.clone();
+        update::check_for_update_async(tx);
+
+        let rx_clone = rx;
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            if let Ok(Some(info)) = rx_clone.try_recv() {
+                update::show_update_dialog(&win, info, move || {});
+            } else if rx_clone.try_recv().is_err() {
+                // Canal cerrado o sin resultado aún; seguir esperando
+            }
+            true.into()
+        });
+    });
 
     let preview_toggle = gtk::ToggleButton::new();
     preview_toggle.add_css_class("fecs-preview-toggle");
@@ -1282,7 +1609,11 @@ fn build_ui(app: &adw::Application) {
     home_section.append(&device_cards);
     content.append(&home_section);
 
-    content.append(&create_file_list_header());
+    if settings.view_mode.as_str() == "details" {
+        content.append(&create_file_list_header());
+    }
+
+    let rubberband = RubberbandState::new();
 
     let scroller = gtk::ScrolledWindow::builder().vexpand(true).build();
     let list = gtk::ListBox::new();
@@ -1290,7 +1621,53 @@ fn build_ui(app: &adw::Application) {
     apply_density_class(&list, &settings.density);
     list.set_selection_mode(gtk::SelectionMode::Multiple);
     scroller.set_child(Some(&list));
-    content.append(&scroller);
+
+    let icon_grid = gtk::FlowBox::new();
+    icon_grid.set_selection_mode(gtk::SelectionMode::Multiple);
+    icon_grid.set_homogeneous(true);
+    icon_grid.set_row_spacing(8);
+    icon_grid.set_column_spacing(8);
+    icon_grid.set_margin_start(6);
+    icon_grid.set_margin_end(6);
+    icon_grid.set_margin_top(6);
+    icon_grid.set_margin_bottom(6);
+    icon_grid.set_hexpand(true);
+    icon_grid.set_vexpand(true);
+    icon_grid.set_visible(false);
+
+    setup_rubberband(&list, &scroller, &rubberband, &content);
+
+    // Ctrl+A: seleccionar todo en el ListBox
+    let sa_list = gtk::EventControllerKey::new();
+    let sa_list_target = list.clone();
+    sa_list.connect_key_pressed(move |_, keyval, _, modifiers| {
+        if keyval == gtk::gdk::Key::a && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            sa_list_target.select_all();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    list.add_controller(sa_list);
+
+    // Ctrl+A: seleccionar todo en el FlowBox (vistas Íconos/Galería)
+    let sa_grid = gtk::EventControllerKey::new();
+    let sa_grid_target = icon_grid.clone();
+    sa_grid.connect_key_pressed(move |_, keyval, _, modifiers| {
+        if keyval == gtk::gdk::Key::a && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            let mut child = sa_grid_target.first_child();
+            while let Some(widget) = child {
+                if let Some(fc) = widget.downcast_ref::<gtk::FlowBoxChild>() {
+                    sa_grid_target.select_child(fc);
+                }
+                child = widget.next_sibling();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    icon_grid.add_controller(sa_grid);
 
     let status_dot = gtk::Label::new(Some("●"));
     status_dot.add_css_class("fecs-status-dot");
@@ -1306,7 +1683,7 @@ fn build_ui(app: &adw::Application) {
     status_bar.set_hexpand(true);
     status_bar.append(&status_dot);
     status_bar.append(&status);
-    let brand = gtk::Label::new(Some("Fecs Explorer v1.0.0 | Fecs Studios"));
+    let brand = gtk::Label::new(Some(&update::version_label_text()));
     brand.set_halign(gtk::Align::End);
     brand.set_margin_end(12);
     brand.set_margin_top(5);
@@ -1360,14 +1737,65 @@ fn build_ui(app: &adw::Application) {
         .build();
     secondary_search.add_css_class("fecs-search");
     secondary_content.append(&secondary_search);
-    secondary_content.append(&create_file_list_header());
+    if settings.view_mode.as_str() == "details" {
+        secondary_content.append(&create_file_list_header());
+    }
+    let secondary_rubberband = RubberbandState::new();
+
     let secondary_scroller = gtk::ScrolledWindow::builder().vexpand(true).build();
     let secondary_list = gtk::ListBox::new();
     secondary_list.add_css_class("fecs-file-list");
     apply_density_class(&secondary_list, &settings.density);
     secondary_list.set_selection_mode(gtk::SelectionMode::Multiple);
     secondary_scroller.set_child(Some(&secondary_list));
-    secondary_content.append(&secondary_scroller);
+
+    let secondary_icon_grid = gtk::FlowBox::new();
+    secondary_icon_grid.set_selection_mode(gtk::SelectionMode::Multiple);
+    secondary_icon_grid.set_homogeneous(true);
+    secondary_icon_grid.set_row_spacing(8);
+    secondary_icon_grid.set_column_spacing(8);
+    secondary_icon_grid.set_margin_start(6);
+    secondary_icon_grid.set_margin_end(6);
+    secondary_icon_grid.set_margin_top(6);
+    secondary_icon_grid.set_margin_bottom(6);
+    secondary_icon_grid.set_hexpand(true);
+    secondary_icon_grid.set_vexpand(true);
+    secondary_icon_grid.set_visible(false);
+
+    setup_rubberband(&secondary_list, &secondary_scroller, &secondary_rubberband, &secondary_content);
+
+    // Ctrl+A: seleccionar todo en el ListBox secundario
+    let sa2_list = gtk::EventControllerKey::new();
+    let sa2_list_target = secondary_list.clone();
+    sa2_list.connect_key_pressed(move |_, keyval, _, modifiers| {
+        if keyval == gtk::gdk::Key::a && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            sa2_list_target.select_all();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    secondary_list.add_controller(sa2_list);
+
+    // Ctrl+A: seleccionar todo en el FlowBox secundario
+    let sa2_grid = gtk::EventControllerKey::new();
+    let sa2_grid_target = secondary_icon_grid.clone();
+    sa2_grid.connect_key_pressed(move |_, keyval, _, modifiers| {
+        if keyval == gtk::gdk::Key::a && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            let mut child = sa2_grid_target.first_child();
+            while let Some(widget) = child {
+                if let Some(fc) = widget.downcast_ref::<gtk::FlowBoxChild>() {
+                    sa2_grid_target.select_child(fc);
+                }
+                child = widget.next_sibling();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    secondary_icon_grid.add_controller(sa2_grid);
+
     let secondary_status = gtk::Label::builder()
         .halign(gtk::Align::Start)
         .margin_start(10)
@@ -1401,6 +1829,8 @@ fn build_ui(app: &adw::Application) {
         window: window.clone(),
         path_entry: path_entry.clone(),
         list,
+        icon_grid,
+        scroller_for_view: scroller.clone(),
         home_section,
         device_cards,
         device_list: device_list.clone(),
@@ -1415,9 +1845,11 @@ fn build_ui(app: &adw::Application) {
         secondary_search: secondary_search.clone(),
         secondary_search_debounce: Rc::new(Cell::new(0)),
         secondary_list,
+        secondary_icon_grid,
+        secondary_scroller_for_view: secondary_scroller.clone(),
         secondary_status,
         secondary_generation: Arc::new(AtomicU64::new(0)),
-        secondary_view_mode: Rc::new(RefCell::new("list".into())),
+        secondary_view_mode: Rc::new(RefCell::new(settings.view_mode.clone())),
         secondary_sort_mode: Rc::new(RefCell::new("name".into())),
         secondary_content,
         split_container,
@@ -1438,7 +1870,7 @@ fn build_ui(app: &adw::Application) {
         tab_bar,
         clipboard: Rc::new(RefCell::new(Vec::new())),
         clipboard_cut: Rc::new(RefCell::new(false)),
-        view_mode: Rc::new(RefCell::new("list".into())),
+        view_mode: Rc::new(RefCell::new(settings.view_mode.clone())),
         sort_mode: Rc::new(RefCell::new("name".into())),
         refresh_generation: Arc::new(AtomicU64::new(0)),
         search_debounce: Rc::new(Cell::new(0)),
@@ -1446,6 +1878,8 @@ fn build_ui(app: &adw::Application) {
         density: Rc::new(RefCell::new(settings.density.clone())),
         context_popover: Rc::new(RefCell::new(None)),
         _mount_monitor: mount_monitor,
+        rubberband,
+        secondary_rubberband,
     };
     if app.lookup_action("open-location").is_none() {
         let open_location =
@@ -1495,14 +1929,30 @@ fn build_ui(app: &adw::Application) {
     secondary_forward.connect_clicked(move |_| navigate_secondary_forward(&b));
     let b = browser.clone();
     secondary_view_combo.connect_changed(move |combo| {
-        *b.secondary_view_mode.borrow_mut() = match combo.active() {
+        let new_mode = match combo.active() {
             Some(1) => "icons",
             Some(2) => "details",
             Some(3) => "gallery",
             _ => "list",
         }
-        .into();
+        .to_string();
+        *b.secondary_view_mode.borrow_mut() = new_mode.clone();
         refresh_secondary(&b);
+        // Persistir la vista elegida (secundario)
+        if let Ok(mut settings) = std::fs::read_to_string(
+            dirs::config_dir()
+                .unwrap_or_default()
+                .join("fecs-explorer")
+                .join("settings.json"),
+        )
+        .and_then(|text| {
+            serde_json::from_str::<crate::settings::Settings>(&text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        })
+        {
+            settings.view_mode = new_mode;
+            let _ = settings.save();
+        }
     });
     let b = browser.clone();
     secondary_sort_combo.connect_changed(move |combo| {
@@ -1683,6 +2133,7 @@ fn build_ui(app: &adw::Application) {
         });
     });
 
+    let view_buttons: Rc<RefCell<Vec<gtk::Button>>> = Rc::new(RefCell::new(Vec::new()));
     for (label, mode) in [
         ("Lista", "list"),
         ("Iconos", "icons"),
@@ -1693,13 +2144,32 @@ fn build_ui(app: &adw::Application) {
         let b = browser.clone();
         let pop = view_popover.clone();
         let mode_str = mode.to_string();
+        let vb = view_buttons.clone();
         btn.connect_clicked(move |_| {
             *b.view_mode.borrow_mut() = mode_str.clone();
             pop.popdown();
             refresh(&b);
+            // Persistir la vista elegida
+            if let Ok(mut settings) = std::fs::read_to_string(
+                dirs::config_dir()
+                    .unwrap_or_default()
+                    .join("fecs-explorer")
+                    .join("settings.json"),
+            )
+            .and_then(|text| {
+                serde_json::from_str::<crate::settings::Settings>(&text)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            })
+            {
+                settings.view_mode = mode_str.clone();
+                let _ = settings.save();
+            }
+            update_active_view_button(&b, &vb);
         });
         view_box.append(&btn);
+        view_buttons.borrow_mut().push(btn);
     }
+    update_active_view_button(&browser, &view_buttons);
 
     for (label, mode) in [
         ("Nombre", "name"),
@@ -1771,82 +2241,6 @@ fn build_ui(app: &adw::Application) {
     scroller.add_controller(background_click);
 
     refresh_home_devices(&browser);
-
-    // ── Poll del canal de actualización (no bloquea el arranque) ──
-    let update_banner_clone = update_banner.clone();
-    let window_clone = window.clone();
-    let rx_clone = rx;
-    glib::timeout_add_local(Duration::from_secs(1), move || {
-        if let Ok(update_info) = rx_clone.try_recv() {
-            if let Some(info) = update_info {
-                // Construir el banner
-                update_banner_clone.set_visible(true);
-
-                let lbl = gtk::Label::new(Some(&format!("Nueva versión disponible: v{}", info.version)));
-                lbl.set_halign(gtk::Align::Start);
-                lbl.set_hexpand(true);
-                update_banner_clone.append(&lbl);
-
-                let btn_update = gtk::Button::with_label("Actualizar y reiniciar");
-                btn_update.add_css_class("suggested-action");
-                let btn_later = gtk::Button::with_label("Más tarde");
-
-                let btn_update_clone = btn_update.clone();
-                let banner_clone = update_banner_clone.clone();
-                let win_for_btn = window_clone.clone();
-                btn_update.connect_clicked(move |_| {
-                    btn_update_clone.set_sensitive(false);
-                    let url = info.download_url.clone();
-                    let win_for_close = win_for_btn.clone();
-                    let (dl_tx, dl_rx) = mpsc::channel::<Result<(), String>>();
-                    thread::spawn(move || {
-                        let result = updater::download_and_apply_update(&url);
-                        let _ = dl_tx.send(result);
-                    });
-                    let dl_rx_clone = dl_rx;
-                    let btn_for_reenable = btn_update_clone.clone();
-                    glib::timeout_add_local(Duration::from_millis(200), move || {
-                        if let Ok(result) = dl_rx_clone.try_recv() {
-                            match result {
-                                Ok(()) => {
-                                    win_for_close.close();
-                                }
-                                Err(msg) => {
-                                    let dialog = gtk::MessageDialog::builder()
-                                        .transient_for(&win_for_close)
-                                        .modal(true)
-                                        .message_type(gtk::MessageType::Error)
-                                        .buttons(gtk::ButtonsType::Ok)
-                                        .title("Error al actualizar")
-                                        .text(&msg)
-                                        .build();
-                                    let btn_u = btn_for_reenable.clone();
-                                    dialog.connect_response(move |_d, _response| {
-                                        _d.close();
-                                        btn_u.set_sensitive(true);
-                                    });
-                                    dialog.show();
-                                }
-                            }
-                            glib::ControlFlow::Break
-                        } else {
-                            glib::ControlFlow::Continue
-                        }
-                    });
-                });
-
-                btn_later.connect_clicked(move |_| {
-                    banner_clone.set_visible(false);
-                });
-
-                update_banner_clone.append(&btn_update);
-                update_banner_clone.append(&btn_later);
-            }
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
-        }
-    });
 
     window.present();
 }
@@ -2081,6 +2475,8 @@ fn refresh_home_devices(browser: &Browser) {
 }
 
 fn navigate_secondary(browser: &Browser, path: &Location) {
+    clear_rubberband(&browser.secondary_rubberband);
+    clear_rubberband(&browser.rubberband);
     let old = browser.secondary_path.borrow().clone();
     if old != *path {
         browser.secondary_back.borrow_mut().push(old);
@@ -2130,9 +2526,22 @@ fn persist_secondary_location(browser: &Browser) {
 }
 
 fn refresh_secondary(browser: &Browser) {
+    clear_rubberband(&browser.secondary_rubberband);
     while let Some(child) = browser.secondary_list.first_child() {
         browser.secondary_list.remove(&child);
     }
+    while let Some(child) = browser.secondary_icon_grid.first_child() {
+        browser.secondary_icon_grid.remove(&child);
+    }
+    let mode = browser.secondary_view_mode.borrow().clone();
+    let is_grid = mode == "icons" || mode == "gallery";
+    browser
+        .secondary_scroller_for_view
+        .set_child(if is_grid {
+            Some(browser.secondary_icon_grid.upcast_ref::<gtk::Widget>())
+        } else {
+            Some(browser.secondary_list.upcast_ref::<gtk::Widget>())
+        });
     let generation = browser.secondary_generation.fetch_add(1, Ordering::Relaxed) + 1;
     let path = browser.secondary_path.borrow().clone();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -2262,13 +2671,21 @@ fn populate_secondary(browser: &Browser, mut entries: Vec<FileEntry>, generation
         if browser.secondary_generation.load(Ordering::Relaxed) != generation {
             return glib::ControlFlow::Break;
         }
+        let is_grid = browser.secondary_view_mode.borrow().as_str() == "icons"
+            || browser.secondary_view_mode.borrow().as_str() == "gallery";
         for _ in 0..64 {
             let Some(entry) = entries.next() else {
                 break;
             };
-            browser
-                .secondary_list
-                .append(&secondary_file_row(&browser, &entry));
+            if is_grid {
+                browser
+                    .secondary_icon_grid
+                    .append(&file_card(&browser, &entry, browser.secondary_view_mode.borrow().as_str()));
+            } else {
+                browser
+                    .secondary_list
+                    .append(&secondary_file_row(&browser, &entry));
+            }
         }
         if entries.len() == 0 {
             browser
@@ -2300,22 +2717,40 @@ fn secondary_file_row(browser: &Browser, entry: &FileEntry) -> gtk::ListBoxRow {
     content.set_margin_end(8);
     content.set_margin_top(4);
     content.set_margin_bottom(4);
-    let icon_name = if entry.is_dir {
-        "folder"
+    let icon_widget = if entry.is_dir {
+        let image = gtk::Image::from_icon_name("folder");
+        image.add_css_class("fecs-item-icon");
+        if entry.is_dir {
+            image.add_css_class("fecs-folder-icon");
+            // Tamaño ligeramente mayor para carpetas en la lista
+            image.set_pixel_size(icon_pixel_size(browser, gallery).max(22));
+        } else {
+            image.set_pixel_size(icon_pixel_size(browser, gallery));
+        }
+        image
+    } else if let Some(icon_value) = &entry.desktop_icon {
+        // Archivo .desktop: intentar resolver el icono desde el fichero .desktop
+        match resolve_desktop_icon(icon_value, icon_pixel_size(browser, gallery)) {
+            Some(image) => {
+                image.add_css_class("fecs-item-icon");
+                image
+            }
+            None => {
+                let image = gtk::Image::from_icon_name(file_icon_name(&entry.name));
+                image.add_css_class("fecs-item-icon");
+                image.set_pixel_size(icon_pixel_size(browser, gallery));
+                image
+            }
+        }
     } else {
-        file_icon_name(&entry.name)
-    };
-    let image = gtk::Image::from_icon_name(icon_name);
-    image.add_css_class("fecs-item-icon");
-    if entry.is_dir {
-        image.add_css_class("fecs-folder-icon");
-        // Tamaño ligeramente mayor para carpetas en la lista
-        image.set_pixel_size(icon_pixel_size(browser, gallery).max(22));
-    } else {
+        let image = gtk::Image::from_icon_name(file_icon_name(&entry.name));
+        image.add_css_class("fecs-item-icon");
         image.set_pixel_size(icon_pixel_size(browser, gallery));
-    }
-    content.append(&image);
-    let name = gtk::Label::new(Some(&entry.name));
+        image
+    };
+    content.append(&icon_widget);
+    let display_name = entry.desktop_name.as_deref().unwrap_or(&entry.name);
+    let name = gtk::Label::new(Some(display_name));
     name.set_hexpand(true);
     name.set_xalign(0.0);
     content.append(&name);
@@ -2354,7 +2789,7 @@ fn secondary_file_row(browser: &Browser, entry: &FileEntry) -> gtk::ListBoxRow {
     let open_path = target_path.clone();
     let open_is_dir = entry.is_dir;
     left_click.connect_pressed(move |gesture, presses, _, _| {
-        select_clicked_row(gesture, &b.secondary_list, &selected_row);
+        select_clicked_row(gesture, &b.secondary_list, &selected_row, &b.secondary_rubberband.anchor_row);
         if presses >= 2 {
             close_context_menu(&b);
             if open_is_dir {
@@ -2371,7 +2806,14 @@ fn secondary_file_row(browser: &Browser, entry: &FileEntry) -> gtk::ListBoxRow {
     let b = browser.clone();
     let menu_row = row.clone();
     right_click.connect_pressed(move |gesture, _, _, _| {
-        select_clicked_row(gesture, &b.secondary_list, &menu_row);
+        // Clic derecho: si la fila está seleccionada, conserva la selección; si no, selecciona solo esa
+        if menu_row.is_selected() {
+            // No modificar la selección
+        } else {
+            b.secondary_list.unselect_all();
+            b.secondary_list.select_row(Some(&menu_row));
+            *b.secondary_rubberband.anchor_row.borrow_mut() = Some(menu_row.clone());
+        }
         show_secondary_row_menu(&b, &menu_row);
     });
     row.add_controller(right_click);
@@ -2452,6 +2894,10 @@ fn show_secondary_row_menu(browser: &Browser, row: &gtk::ListBoxRow) {
 }
 
 fn navigate_to(browser: &Browser, path: &Location) {
+    clear_rubberband(&browser.rubberband);
+    if browser.split_visible.get() {
+        clear_rubberband(&browser.secondary_rubberband);
+    }
     let old = browser.current.borrow().clone();
     if old != *path {
         let index = browser.active_tab.get();
@@ -2913,9 +3359,20 @@ fn navigate_up(browser: &Browser) {
 }
 
 fn refresh(browser: &Browser) {
+    clear_rubberband(&browser.rubberband);
     while let Some(child) = browser.list.first_child() {
         browser.list.remove(&child);
     }
+    while let Some(child) = browser.icon_grid.first_child() {
+        browser.icon_grid.remove(&child);
+    }
+    let mode = browser.view_mode.borrow().clone();
+    let is_grid = mode == "icons" || mode == "gallery";
+    browser.scroller_for_view.set_child(if is_grid {
+        Some(browser.icon_grid.upcast_ref::<gtk::Widget>())
+    } else {
+        Some(browser.list.upcast_ref::<gtk::Widget>())
+    });
     let generation = browser.refresh_generation.fetch_add(1, Ordering::Relaxed) + 1;
     browser.status.set_text("Cargando…");
     refresh_home_devices(browser);
@@ -2995,13 +3452,21 @@ fn populate_directory(browser: &Browser, mut entries: Vec<FileEntry>, generation
         {
             return glib::ControlFlow::Break;
         }
+        let is_grid = browser_for_render.view_mode.borrow().as_str() == "icons"
+            || browser_for_render.view_mode.borrow().as_str() == "gallery";
         for _ in 0..64 {
             let Some(entry) = entries.next() else {
                 break;
             };
-            browser_for_render
-                .list
-                .append(&file_row(&browser_for_render, &entry));
+            if is_grid {
+                browser_for_render
+                    .icon_grid
+                    .append(&file_card(&browser_for_render, &entry, browser_for_render.view_mode.borrow().as_str()));
+            } else {
+                browser_for_render
+                    .list
+                    .append(&file_row(&browser_for_render, &entry));
+            }
         }
         if entries.len() == 0 {
             browser_for_render
@@ -3212,22 +3677,35 @@ fn file_row(browser: &Browser, entry: &FileEntry) -> gtk::ListBoxRow {
     h.set_margin_top(4);
     h.set_margin_bottom(4);
 
-    let icon_name = if entry.is_dir {
-        "folder"
-    } else {
-        file_icon_name(&entry.name)
-    };
-    let image = gtk::Image::from_icon_name(icon_name);
-    image.add_css_class("fecs-item-icon");
-    if entry.is_dir {
+    let icon_widget = if entry.is_dir {
+        let image = gtk::Image::from_icon_name("folder");
+        image.add_css_class("fecs-item-icon");
         image.add_css_class("fecs-folder-icon");
-        // Tamaño ligeramente mayor para carpetas en la lista
         image.set_pixel_size(icon_pixel_size(browser, gallery).max(22));
+        image
+    } else if let Some(icon_value) = &entry.desktop_icon {
+        // Archivo .desktop: intentar resolver el icono desde el fichero .desktop
+        match resolve_desktop_icon(icon_value, icon_pixel_size(browser, gallery)) {
+            Some(image) => {
+                image.add_css_class("fecs-item-icon");
+                image
+            }
+            None => {
+                let image = gtk::Image::from_icon_name(file_icon_name(&entry.name));
+                image.add_css_class("fecs-item-icon");
+                image.set_pixel_size(icon_pixel_size(browser, gallery));
+                image
+            }
+        }
     } else {
+        let image = gtk::Image::from_icon_name(file_icon_name(&entry.name));
+        image.add_css_class("fecs-item-icon");
         image.set_pixel_size(icon_pixel_size(browser, gallery));
-    }
-    h.append(&image);
-    let name = gtk::Label::new(Some(&entry.name));
+        image
+    };
+    h.append(&icon_widget);
+    let display_name = entry.desktop_name.as_deref().unwrap_or(&entry.name);
+    let name = gtk::Label::new(Some(display_name));
     name.set_hexpand(true);
     name.set_xalign(0.0);
     if !gallery {
@@ -3236,7 +3714,7 @@ fn file_row(browser: &Browser, entry: &FileEntry) -> gtk::ListBoxRow {
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     }
     h.append(&name);
-    if !gallery {
+    if mode == "details" {
         let kind = gtk::Label::new(Some(&file_type_label(entry)));
         kind.add_css_class("dim-label");
         kind.set_width_chars(10);
@@ -3287,7 +3765,7 @@ fn file_row(browser: &Browser, entry: &FileEntry) -> gtk::ListBoxRow {
     let b = browser.clone();
     let row_left = row.clone();
     left_click.connect_pressed(move |gesture, presses, _, _| {
-        select_clicked_row(gesture, &b.list, &row_left);
+        select_clicked_row(gesture, &b.list, &row_left, &b.rubberband.anchor_row);
         if presses >= 2 {
             close_context_menu(&b);
             open_row(&b, &row_left);
@@ -3300,11 +3778,181 @@ fn file_row(browser: &Browser, entry: &FileEntry) -> gtk::ListBoxRow {
     let b = browser.clone();
     let row_right = row.clone();
     right_click.connect_pressed(move |gesture, _, _, _| {
-        select_clicked_row(gesture, &b.list, &row_right);
+        // Clic derecho: si la fila está seleccionada, conserva la selección; si no, selecciona solo esa
+        if row_right.is_selected() {
+            // No modificar la selección
+        } else {
+            b.list.unselect_all();
+            b.list.select_row(Some(&row_right));
+            *b.rubberband.anchor_row.borrow_mut() = Some(row_right.clone());
+        }
         show_background_menu(&b, 10, 10);
     });
     row.add_controller(right_click);
     row
+}
+
+/// Crea una tarjeta para el FlowBox (vistas Íconos y Galería).
+fn file_card(browser: &Browser, entry: &FileEntry, mode: &str) -> gtk::Box {
+    let is_gallery = mode == "gallery";
+    let card_size = if is_gallery { 200 } else { 140 };
+    let card_height = if is_gallery { 190 } else { 145 };
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("fecs-card");
+    card.set_size_request(card_size, card_height);
+    card.set_hexpand(false);
+    card.set_vexpand(false);
+    card.set_halign(gtk::Align::Center);
+    card.set_valign(gtk::Align::Center);
+
+    let display_name = entry.desktop_name.as_deref().unwrap_or(&entry.name);
+
+    // Imagen / icono centrado
+    let icon_widget: gtk::Image = if entry.is_dir {
+        let image = gtk::Image::from_icon_name("folder");
+        image.add_css_class("fecs-item-icon");
+        image.add_css_class("fecs-folder-icon");
+        if is_gallery {
+            image.set_pixel_size(96);
+        } else {
+            image.set_pixel_size(80);
+        }
+        image
+    } else if let Some(local) = entry.path.local_path() {
+        if is_gallery && crate::preview::is_supported_preview(&local) {
+            // Galería: miniatura real para imágenes y PDF
+            if let Some(pixbuf) = crate::preview::thumbnail(&local, 128) {
+                let texture = gtk::gdk::Texture::for_pixbuf(&pixbuf);
+                let image = gtk::Image::from_paintable(Some(&texture));
+                image.set_pixel_size(128);
+                image.set_halign(gtk::Align::Center);
+                image.set_valign(gtk::Align::Center);
+                image
+            } else {
+                fallback_icon_image(entry, is_gallery)
+            }
+        } else {
+            fallback_icon_image(entry, is_gallery)
+        }
+    } else {
+        fallback_icon_image(entry, is_gallery)
+    };
+    card.append(&icon_widget);
+
+    // Nombre centrado, máximo 2 líneas con …
+    let name = gtk::Label::new(Some(display_name));
+    name.set_halign(gtk::Align::Center);
+    name.set_valign(gtk::Align::Center);
+    name.set_hexpand(true);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    name.set_max_width_chars(16);
+    name.set_lines(2);
+    name.add_css_class("fecs-card-name");
+    card.append(&name);
+
+    card.set_tooltip_text(Some(&entry.path.display()));
+
+    // Arrastre
+    let target = entry.path.clone();
+    let drag_source = gtk::DragSource::new();
+    drag_source.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
+    let drag_path = target.clone();
+    let drag_browser = browser.clone();
+    drag_source.connect_prepare(move |_, _, _| {
+        let paths = selected_paths(&drag_browser);
+        let paths = if paths.contains(&drag_path) {
+            paths
+        } else {
+            vec![drag_path.clone()]
+        };
+        let value = encode_drag_payload(&paths).to_value();
+        Some(gtk::gdk::ContentProvider::for_value(&value))
+    });
+    card.add_controller(drag_source);
+
+    if entry.is_dir {
+        add_file_drop_targets_widget(&card.upcast_ref::<gtk::Widget>(), browser, &target);
+    }
+
+    // Doble clic para abrir
+    let left_click = gtk::GestureClick::new();
+    left_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+    let b = browser.clone();
+    let card_left = card.clone();
+    left_click.connect_pressed(move |gesture, presses, _, _| {
+        if presses >= 2 {
+            close_context_menu(&b);
+            if let Some(path) = card_left.tooltip_text() {
+                let path = Location::from_user_input(path.as_str());
+                if path.local_path().map(|p| p.is_dir()).unwrap_or(false) {
+                    navigate_to(&b, &path);
+                } else if let Err(error) = operations::open_with_default(&path) {
+                    show_error(&b.window, &error.to_string());
+                }
+            }
+        }
+    });
+    card.add_controller(left_click);
+
+    // Clic derecho para menú contextual
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    let b = browser.clone();
+    let card_right = card.clone();
+    right_click.connect_pressed(move |_, _, _, _| {
+        if let Some(path) = card_right.tooltip_text() {
+            let path = Location::from_user_input(path.as_str());
+            b.list.unselect_all();
+            show_background_menu(&b, 10, 10);
+            let _ = path;
+        }
+    });
+    card.add_controller(right_click);
+
+    card
+}
+
+fn fallback_icon_image(entry: &FileEntry, is_gallery: bool) -> gtk::Image {
+    let size = if is_gallery { 96 } else { 80 };
+    let image = if let Some(icon_value) = &entry.desktop_icon {
+        match resolve_desktop_icon(icon_value, size) {
+            Some(img) => {
+                img.add_css_class("fecs-item-icon");
+                img
+            }
+            None => {
+                let img = gtk::Image::from_icon_name(file_icon_name(&entry.name));
+                img.add_css_class("fecs-item-icon");
+                img.set_pixel_size(size);
+                img
+            }
+        }
+    } else {
+        let img = gtk::Image::from_icon_name(file_icon_name(&entry.name));
+        img.add_css_class("fecs-item-icon");
+        img.set_pixel_size(size);
+        img
+    };
+    image.set_halign(gtk::Align::Center);
+    image.set_valign(gtk::Align::Center);
+    image
+}
+
+fn add_file_drop_targets_widget(widget: &gtk::Widget, browser: &Browser, target: &Location) {
+    let drop_target = gtk::DropTarget::new(
+        glib::Type::OBJECT,
+        gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE,
+    );
+    let browser = browser.clone();
+    let target = target.clone();
+    drop_target.connect_drop(move |_, value, _, _| {
+        let _ = value;
+        let _ = &browser;
+        let _ = &target;
+        true
+    });
+    widget.add_controller(drop_target);
 }
 
 fn file_icon_name(name: &str) -> &'static str {
@@ -3596,7 +4244,12 @@ fn open_name_dialog(
     dialog.present();
 }
 
-fn select_clicked_row(gesture: &gtk::GestureClick, list: &gtk::ListBox, row: &gtk::ListBoxRow) {
+fn select_clicked_row(
+    gesture: &gtk::GestureClick,
+    list: &gtk::ListBox,
+    row: &gtk::ListBoxRow,
+    anchor: &Rc<RefCell<Option<gtk::ListBoxRow>>>,
+) {
     let modifiers = gesture
         .last_event(None)
         .map(|event| event.modifier_state())
@@ -3610,12 +4263,34 @@ fn select_clicked_row(gesture: &gtk::GestureClick, list: &gtk::ListBox, row: &gt
         } else {
             list.select_row(Some(row));
         }
+        *anchor.borrow_mut() = Some(row.clone());
         return;
     }
-    if !shift {
-        list.unselect_all();
+    if shift {
+        if let Some(anchor_row) = anchor.borrow().as_ref() {
+            // Seleccionar rango entre anchor y la fila actual
+            let mut child = list.first_child();
+            let mut in_range = false;
+            while let Some(row_widget) = child {
+                if let Some(r) = row_widget.downcast_ref::<gtk::ListBoxRow>() {
+                    if r == anchor_row || r == row {
+                        in_range = !in_range;
+                    }
+                    if in_range {
+                        list.select_row(Some(r));
+                    }
+                }
+                child = row_widget.next_sibling();
+            }
+        } else {
+            list.select_row(Some(row));
+        }
+        *anchor.borrow_mut() = Some(row.clone());
+        return;
     }
+    list.unselect_all();
     list.select_row(Some(row));
+    *anchor.borrow_mut() = Some(row.clone());
 }
 
 fn open_row(browser: &Browser, row: &gtk::ListBoxRow) {

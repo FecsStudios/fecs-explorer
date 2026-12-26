@@ -1,3 +1,4 @@
+use crate::filesystem::desktop::resolve_desktop_entry;
 use crate::filesystem::location::Location;
 use gio::prelude::*;
 use std::io;
@@ -13,6 +14,10 @@ pub struct FileEntry {
     pub size_label: String,
     pub size_bytes: u64,
     pub modified: Option<std::time::SystemTime>,
+    /// Valor de `Icon=` extraído del archivo `.desktop` (si aplica).
+    pub desktop_icon: Option<String>,
+    /// Valor de `Name=` extraído del archivo `.desktop` (si aplica).
+    pub desktop_name: Option<String>,
 }
 
 fn to_io_error(error: glib::Error) -> io::Error {
@@ -65,6 +70,19 @@ fn entry_from_info(path: &Location, name: &str, info: &gio::FileInfo) -> FileEnt
     let size_bytes = info.size().max(0) as u64;
     let modified = (info.attribute_uint64("time::modified") > 0)
         .then(|| UNIX_EPOCH + Duration::from_secs(info.attribute_uint64("time::modified")));
+
+    // Extraer información de archivo .desktop si aplica
+    let (desktop_icon, desktop_name) = if path.extension().map(|e| e == "desktop").unwrap_or(false) {
+        if let Some(local_path) = path.local_path() {
+            let desktop_info = resolve_desktop_entry(local_path);
+            (desktop_info.icon, desktop_info.name)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     FileEntry {
         name: name.to_string(),
         path: path.clone(),
@@ -76,6 +94,8 @@ fn entry_from_info(path: &Location, name: &str, info: &gio::FileInfo) -> FileEnt
         },
         size_bytes,
         modified,
+        desktop_icon,
+        desktop_name,
     }
 }
 

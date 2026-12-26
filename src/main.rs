@@ -1,5 +1,5 @@
 mod app;
-mod updater;
+mod update;
 mod filesystem;
 mod organizer;
 mod preview;
